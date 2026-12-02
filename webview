@@ -1,0 +1,8 @@
+#! /bin/bash
+DENO_TS_FILE="$HOME/render-proxy.ts"
+#deno run --allow-net --allow-env $DENO_TS_FILE >/dev/null 2>&1 &
+deno run --allow-net --allow-env $DENO_TS_FILE &
+DENO_PROC=$!
+sleep 1
+w3m "http://127.0.0.1:5555/?url=${1}"
+kill $DENO_PROC
