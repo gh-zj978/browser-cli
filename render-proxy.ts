@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { Window } from "npm:happy-dom@20";
 
 // ── 全域保底：頁面腳本的錯誤不要讓 proxy 掛掉 ─────────────────────
@@ -16,13 +17,126 @@ const UA =
 const FETCH_TIMEOUT_MS = 15_000;
 const SETTLE_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS = 8;
-const CLICKABLE = "button, [onclick], [role='button'], input[type='button']";
+const CLICKABLE =
+  "button, [onclick], [role='button'], input[type='button'], [data-has-click]";
+const BLOCKED_HOST =
+  /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com)$/i;
 
 const sessions = new Map<string, Window>();
+const jars = new Map<string, CookieJar>();
 
 interface FetchInit {
   method?: string;
   body?: string;
+}
+
+// ── Cookie Jar ────────────────────────────────────────────────
+interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  hostOnly: boolean;
+  path: string;
+  expires?: number;
+  httpOnly: boolean;
+}
+
+class CookieJar {
+  #cookies = new Map<string, StoredCookie>();
+
+  saveFromResponse(res: Response, reqUrl: string) {
+    const list = res.headers.getSetCookie?.() ?? [];
+    for (const raw of list) this.setCookie(raw, reqUrl, true);
+  }
+
+  setCookie(raw: string, reqUrl: string, allowHttpOnly = false) {
+    const parts = raw.split(";").map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const eq = parts[0].indexOf("=");
+    if (eq <= 0) return;
+
+    const u = new URL(reqUrl);
+    const name = parts[0].slice(0, eq).trim();
+    const value = parts[0].slice(eq + 1).trim();
+    let domain = u.hostname.toLowerCase();
+    let hostOnly = true;
+    let path = u.pathname.slice(0, u.pathname.lastIndexOf("/") + 1) || "/";
+    let expires: number | undefined;
+    let httpOnly = false;
+
+    for (const attr of parts.slice(1)) {
+      const [k, ...vParts] = attr.split("=");
+      const key = k.toLowerCase();
+      const val = vParts.join("=").trim();
+      if (key === "domain" && val) {
+        domain = val.replace(/^\./, "").toLowerCase();
+        hostOnly = false;
+      } else if (key === "path" && val.startsWith("/")) {
+        path = val;
+      } else if (key === "max-age" && /^-?\d+$/.test(val)) {
+        expires = Date.now() + Number(val) * 1000;
+      } else if (key === "expires" && val) {
+        const t = Date.parse(val);
+        if (!Number.isNaN(t)) expires = t;
+      } else if (key === "httponly") {
+        httpOnly = true;
+      }
+    }
+
+    if (!hostOnly) {
+      const h = u.hostname.toLowerCase();
+      if (!domain.includes(".") || !(h === domain || h.endsWith("." + domain))) {
+        return;
+      }
+    }
+
+    if (httpOnly && !allowHttpOnly) return;
+    const storeKey = `${domain}|${path}|${name}`;
+    if (expires !== undefined && expires <= Date.now()) {
+      this.#cookies.delete(storeKey);
+      return;
+    }
+    this.#cookies.set(storeKey, {
+      name,
+      value,
+      domain,
+      hostOnly,
+      path,
+      expires,
+      httpOnly,
+    });
+  }
+
+  getHeader(reqUrl: string, forDocument = false): string {
+    const u = new URL(reqUrl);
+    const host = u.hostname.toLowerCase();
+    const now = Date.now();
+    const matched: StoredCookie[] = [];
+
+    for (const [key, c] of this.#cookies) {
+      if (c.expires !== undefined && c.expires <= now) {
+        this.#cookies.delete(key);
+        continue;
+      }
+      if (forDocument && c.httpOnly) continue;
+      const domainMatch = c.hostOnly
+        ? host === c.domain
+        : host === c.domain || host.endsWith("." + c.domain);
+      if (domainMatch && u.pathname.startsWith(c.path)) {
+        matched.push(c);
+      }
+    }
+    return matched.map((c) => `${c.name}=${c.value}`).join("; ");
+  }
+}
+
+function jarFor(sid: string): CookieJar {
+  let jar = jars.get(sid);
+  if (!jar) {
+    jar = new CookieJar();
+    jars.set(sid, jar);
+  }
+  return jar;
 }
 
 // ── 小工具 ─────────────────────────────────────────────────────
@@ -37,17 +151,27 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function doFetch(url: string, init: FetchInit = {}): Promise<Response> {
+async function doFetch(
+  url: string,
+  init: FetchInit = {},
+  jar?: CookieJar,
+): Promise<Response> {
   const headers: Record<string, string> = { "User-Agent": UA };
   if (init.body !== undefined) {
     headers["Content-Type"] = "application/x-www-form-urlencoded";
   }
-  return fetch(url, {
+  if (jar) {
+    const cookieStr = jar.getHeader(url, false);
+    if (cookieStr) headers["Cookie"] = cookieStr;
+  }
+  const res = await fetch(url, {
     method: init.method ?? "GET",
     body: init.body,
     headers,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
+  jar?.saveFromResponse(res, res.url || url);
+  return res;
 }
 
 function isPrivateHost(h: string): boolean {
@@ -65,6 +189,66 @@ function guardPageRequest(win: any, u: URL) {
     throw new TypeError("Failed to fetch");
   }
 }
+
+
+function snapshotPopulatedBlocks(win: Window): Set<Element> {
+  return new Set(win.document.querySelectorAll("div, li, article, section, tr"));
+}
+
+
+function markFirstNewBlock(win: Window, before: Set<Element>): boolean {
+  win.document.querySelectorAll("[data-scroll-anchor]").forEach((el) =>
+    el.removeAttribute("data-scroll-anchor")
+  );
+  const firstNew = [...win.document.querySelectorAll("div, li, article, section, tr")].find(
+    (el) => {
+      if (before.has(el)) return false;
+      if (el.closest("footer, [class*='footer'], nav, header, [class*='loading']")) return false;
+      return (el.textContent ?? "").trim().length > 15;
+    },
+  );
+  if (firstNew) {
+    firstNew.setAttribute("data-scroll-anchor", "before");
+    return true;
+  }
+  return false;
+}
+
+
+async function triggerScrollLoad(win: Window, markAnchor = false): Promise<boolean> {
+  try {
+    const before = markAnchor ? snapshotPopulatedBlocks(win) : null;
+    const base = ((win as any).__virtualScrollY ?? 0) + 2000;
+    (win as any).__virtualScrollY = base;
+    const targets: any[] = [...((win as any).__scrollTargets ?? [win, win.document])];
+
+    for (const pos of [base - 1000, base]) {
+      for (const prop of ["scrollY", "pageYOffset"]) {
+        Object.defineProperty(win, prop, { get: () => pos, configurable: true });
+      }
+      if (win.document?.documentElement) win.document.documentElement.scrollTop = pos;
+      if (win.document?.body) win.document.body.scrollTop = pos;
+
+      for (const t of targets) {
+        if (t && t.nodeType === 1) {
+          try { t.scrollTop = pos; } catch {}
+        }
+        try {
+          t?.dispatchEvent?.(new win.Event("scroll", { bubbles: true }));
+        } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    await waitSettled(win, 3_000);
+    return before ? markFirstNewBlock(win, before) : false;
+  } catch {
+    return false;
+  }
+}
+
+
+
+
 
 // 依 Content-Type / <meta charset> 解碼，Big5、GBK 網頁才不會亂碼
 async function decodeBody(res: Response): Promise<string> {
@@ -102,6 +286,7 @@ async function setSession(sid: string, win: Window) {
   while (sessions.size > MAX_SESSIONS) {
     const [k, w] = sessions.entries().next().value as [string, Window];
     sessions.delete(k);
+    jars.delete(k);
     await closeWin(w);
   }
 }
@@ -132,25 +317,28 @@ async function waitSettled(win: Window, timeoutMs = SETTLE_TIMEOUT_MS) {
   }
 }
 
-async function inlineScripts(html: string, baseUrl: string) {
+async function inlineScripts(html: string, baseUrl: string, jar?: CookieJar) {
   const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
   const matches = [...html.matchAll(re)];
+  const hasNoModule = matches.some(([, attrs]) => /\bnomodule\b/i.test(attrs));
   const pageHost = new URL(baseUrl).hostname;
 
-  // 1. 並行下載所有外部腳本，結果存在對應原位置的陣列裡
+  // 1. 並行下載所有非 module 的外部腳本（保留 nomodule 傳統 bundle 供無 module 環境執行）
   const fetched = await Promise.all(
     matches.map(async ([, attrs]) => {
       if (/\btype\s*=\s*["']?module["']?/i.test(attrs)) return null;
       const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs);
       if (!srcMatch) return null;
+      if (/challenges\.cloudflare\.com/i.test(srcMatch[1])) return null;
 
       try {
         const absUrl = new URL(srcMatch[1].replace(/&amp;/g, "&"), baseUrl).href;
         const targetHost = new URL(absUrl).hostname;
+        if (BLOCKED_HOST.test(targetHost)) return null;
         if (targetHost !== pageHost && isPrivateHost(targetHost)) {
           return null;
         }
-        const res = await doFetch(absUrl);
+        const res = await doFetch(absUrl, {}, jar);
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -167,7 +355,7 @@ async function inlineScripts(html: string, baseUrl: string) {
     }),
   );
 
-  // 2. 嚴格依照 HTML 原本出現的順序組裝 stub，絕不依賴下載完成先後
+  // 2. 嚴格依照 HTML 原本出現的順序組裝 stub
   const scripts: string[] = [];
   const deferredStubs: string[] = [];
   let out = "";
@@ -178,6 +366,19 @@ async function inlineScripts(html: string, baseUrl: string) {
     const start = m.index!;
     out += html.slice(lastIndex, start);
     lastIndex = start + fullTag.length;
+
+    if (/challenges\.cloudflare\.com/i.test(attrs)) return;
+    if (hasNoModule && /\btype\s*=\s*["']?module["']?/i.test(attrs) && /\bsrc\s*=/i.test(attrs)) {
+      return;
+    }
+    const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    if (srcMatch) {
+      try {
+        const host = new URL(srcMatch[1].replace(/&amp;/g, "&"), baseUrl).hostname;
+        if (BLOCKED_HOST.test(host)) return;
+      } catch {}
+    }
+
 
     const js = fetched[i];
     if (js === null) {
@@ -208,12 +409,21 @@ async function inlineScripts(html: string, baseUrl: string) {
 }
 
 // ── 瀏覽器環境 Mock ────────────────────────────────────────────
-function installMocks(win: any) {
+function installMocks(win: any, jar = new CookieJar()) {
+  // 0. 同步 document.cookie（支援雙重提交 CSRF Token，如 Axios / Laravel XSRF-TOKEN）
+  try {
+    Object.defineProperty(win.document, "cookie", {
+      get: () => jar.getHeader(win.location.href, true),
+      set: (val: string) => jar.setCookie(String(val), win.location.href, false),
+      configurable: true,
+    });
+  } catch {}
+
   // 1. 排程 API
   win.requestIdleCallback = (cb: Function) =>
     setTimeout(() => cb({ timeRemaining: () => 50 }), 1);
 
-  // 2. navigator 探針
+  // 2. navigator 探針與 screen 尺寸同步（1280x800）
   const mockNav: Record<string, any> = {
     webdriver: false,
     deviceMemory: 8,
@@ -241,6 +451,22 @@ function installMocks(win: any) {
     try {
       Object.defineProperty(win.navigator, key, { value: val, configurable: true });
     } catch {}
+  }
+
+  if (win.screen) {
+    const screenMetrics: Record<string, number> = {
+      width: 1280,
+      height: 800,
+      availWidth: 1280,
+      availHeight: 800,
+      colorDepth: 24,
+      pixelDepth: 24,
+    };
+    for (const [k, v] of Object.entries(screenMetrics)) {
+      try {
+        Object.defineProperty(win.screen, k, { get: () => v, configurable: true });
+      } catch {}
+    }
   }
 
   // 3. Canvas / WebGL
@@ -333,6 +559,7 @@ function installMocks(win: any) {
     constructor(cb: any) { this.cb = cb; }
     observe(target: any) {
       if (!target || this.seen.has(target)) return;
+      (win as any).__hasInfiniteScroll = true;
       this.seen.add(target);
       setTimeout(() => {
         if (ioTotal >= 300 || target.isConnected === false) return;
@@ -347,10 +574,13 @@ function installMocks(win: any) {
 
   win.ResizeObserver = class {
     private cb: any;
+    private seen = new WeakSet<object>();
     constructor(cb: any) { this.cb = cb; }
     observe(target: any) {
+      if (!target || this.seen.has(target)) return;
+      this.seen.add(target);
       setTimeout(() => {
-        if (target && target.isConnected === false) return;
+        if (target.isConnected === false) return;
         try {
           this.cb([{ target, contentRect: { width: 1280, height: 800, top: 0, left: 0 } }], this);
         } catch {}
@@ -407,6 +637,32 @@ function installMocks(win: any) {
     };
   }
 
+  // 標記直接透過 addEventListener 綁定 click 或 scroll 的元素／視窗
+  const scrollTargets = new Set<any>([win, win.document]);
+  (win as any).__scrollTargets = scrollTargets;
+
+  for (const target of [
+    win,
+    win.document,
+    win.EventTarget?.prototype,
+    win.Element?.prototype,
+    win.HTMLElement?.prototype,
+  ]) {
+    if (!target?.addEventListener) continue;
+    const orig = target.addEventListener;
+    target.addEventListener = function (type: string, ...rest: any[]) {
+      if (type === "click" && (this as any)?.nodeType === 1) {
+        (this as any).setAttribute?.("data-has-click", "");
+      }
+      if (type === "scroll") {
+        (win as any).__hasInfiniteScroll = true;
+        if (this) scrollTargets.add(this);
+      }
+      return orig.call(this, type, ...rest);
+    };
+  }
+
+
   // 8. 鎖死原生 HTMLElement，防止 WebComponents Polyfill 覆寫搞壞 DOM 工廠
   try {
     Object.defineProperty(win, "HTMLElement", {
@@ -438,14 +694,20 @@ function installMocks(win: any) {
     queueMicrotask(async () => {
       try {
         const absUrl = new URL(rawSrc, win.location.href).href;
-        guardPageRequest(win, new URL(absUrl));
-        const res = await doFetch(absUrl);
+        const targetU = new URL(absUrl);
+        if (BLOCKED_HOST.test(targetU.hostname)) {
+          el.dispatchEvent(new win.Event("error"));
+          return;
+        }
+        guardPageRequest(win, targetU);
+        const res = await doFetch(absUrl, {}, jar);
         const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
         if (!res.ok || ctype.includes("text/html")) {
           await res.body?.cancel();
           el.dispatchEvent(new win.Event("error"));
           return;
         }
+        console.error(`[動態JS載入] ${res.status} ${absUrl}`);
         const code = await decodeBody(res);
         win.eval(code);
         el.dispatchEvent(new win.Event("load"));
@@ -453,7 +715,9 @@ function installMocks(win: any) {
         console.error(`[動態腳本錯誤] ${rawSrc}:`, e);
         el.dispatchEvent(new win.Event("error"));
       } finally {
-        pendingNet--;
+        setTimeout(() => {
+          pendingNet--;
+        }, 50);
       }
     });
   };
@@ -472,7 +736,7 @@ function installMocks(win: any) {
 
         const absUrl = new URL(rawSrc, win.location.href).href;
         guardPageRequest(win, new URL(absUrl));
-        const res = await doFetch(absUrl);
+        const res = await doFetch(absUrl, {}, jar);
         if (!res.ok) {
           await res.body?.cancel();
           el.dispatchEvent(new win.Event("error"));
@@ -480,7 +744,11 @@ function installMocks(win: any) {
         }
 
         const rawHtml = await decodeBody(res);
-        const { html: subHtml, scripts: subScripts } = await inlineScripts(rawHtml, absUrl);
+        const { html: subHtml, scripts: subScripts } = await inlineScripts(
+          rawHtml,
+          absUrl,
+          jar,
+        );
 
         subWin.addEventListener("error", (e: any) =>
           console.error("[子框架報錯]:", e.message, e.error)
@@ -565,7 +833,7 @@ function installMocks(win: any) {
           Object.defineProperty(subWin, "top", { get: () => parentProxy, configurable: true });
         } catch {}
 
-        installMocks(subWin);
+        installMocks(subWin, jar);
         (subWin as any).__execPreloaded = (idx: number) => {
           try { subWin.eval(subScripts[idx]); } catch {}
         };
@@ -710,30 +978,64 @@ function installMocks(win: any) {
     };
   }
 
-  // 10. 覆寫 window.fetch，繞過 Happy DOM 的嚴格 CORS 限制，改由 Deno 直接發請求
+  // 10. 覆寫 window.fetch，繞過 Happy DOM 的嚴格 CORS 限制並自動維護 Cookie Jar
   win.fetch = async (input: any, init: any = {}) => {
     pendingNet++;
     try {
       const reqUrl = typeof input === "string" ? input : input?.url;
       const absUrl = new URL(reqUrl, win.location.href).href;
-      guardPageRequest(win, new URL(absUrl));
+      const targetU = new URL(absUrl);
+      if (BLOCKED_HOST.test(targetU.hostname)) {
+        return new Response(null, { status: 204 });
+      }
+      const pageU = new URL(win.location.href);
+      guardPageRequest(win, targetU);
+
       const headers = new Headers(init?.headers || input?.headers || {});
       if (!headers.has("User-Agent")) headers.set("User-Agent", UA);
       if (!headers.has("Referer")) headers.set("Referer", win.location.href);
 
-      return await fetch(absUrl, {
+      const creds = init?.credentials ?? input?.credentials ?? "same-origin";
+      const shouldSendCookie =
+        creds === "include" ||
+        (creds === "same-origin" && targetU.origin === pageU.origin);
+      if (shouldSendCookie && !headers.has("Cookie")) {
+        const cookieStr = jar.getHeader(absUrl, false);
+        if (cookieStr) headers.set("Cookie", cookieStr);
+      }
+
+      const res = await fetch(absUrl, {
         method: init?.method || input?.method || "GET",
         headers,
         body: init?.body,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
+      jar.saveFromResponse(res, absUrl);
+
+      console.error(`[Fetch] ${init?.method || "GET"} ${res.status} ${absUrl}`);
+      if (!res.ok) {
+        const errTxt = await res.clone().text().catch(() => "");
+        console.error(`[Fetch錯誤內容]:`, errTxt.slice(0, 300));
+      }
+      return res;
+    } catch (e) {
+      console.error("[win.fetch 內部例外]:", e);
+      throw e;
     } finally {
-      pendingNet--;
+      setTimeout(() => {
+        pendingNet--;
+      }, 50);
     }
   };
 
   // 11. 覆寫 XMLHttpRequest 轉接至 win.fetch
-  win.XMLHttpRequest = class MockXHR extends win.EventTarget {
+  win.XMLHttpRequest = class MockXHR {
+    static UNSENT = 0;
+    static OPENED = 1;
+    static HEADERS_RECEIVED = 2;
+    static LOADING = 3;
+    static DONE = 4;
+
     readyState = 0;
     status = 0;
     statusText = "";
@@ -747,11 +1049,32 @@ function installMocks(win: any) {
     onerror: ((e?: any) => void) | null = null;
     onreadystatechange: ((e?: any) => void) | null = null;
     onloadend: ((e?: any) => void) | null = null;
+    onabort: ((e?: any) => void) | null = null;
+    ontimeout: ((e?: any) => void) | null = null;
+
     #method = "GET";
     #url = "";
     #headers: Record<string, string> = {};
     #resHeaders = new Headers();
+    #listeners = new Map<string, Set<Function>>();
 
+    addEventListener(type: string, cb: any) {
+      if (typeof cb !== "function") return;
+      if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
+      this.#listeners.get(type)!.add(cb);
+    }
+    removeEventListener(type: string, cb: any) {
+      this.#listeners.get(type)?.delete(cb);
+    }
+    dispatchEvent(ev: any) {
+      const set = this.#listeners.get(ev.type);
+      if (set) {
+        for (const cb of [...set]) {
+          try { cb.call(this, ev); } catch (e) { console.error("[XHR監聽器錯誤]:", e); }
+        }
+      }
+      return true;
+    }
     open(method: string, url: string) {
       this.#method = method;
       this.#url = url;
@@ -771,7 +1094,12 @@ function installMocks(win: any) {
     abort() {}
     #fire(type: string) {
       const ev = new win.Event(type);
-      (this as any)[`on${type}`]?.(ev);
+      Object.defineProperty(ev, "target", { value: this });
+      Object.defineProperty(ev, "currentTarget", { value: this });
+      const handler = (this as any)[`on${type}`];
+      if (typeof handler === "function") {
+        try { handler.call(this, ev); } catch (e) { console.error(`[XHR on${type}錯誤]:`, e); }
+      }
       this.dispatchEvent(ev);
     }
     async send(body?: any) {
@@ -780,13 +1108,24 @@ function installMocks(win: any) {
           method: this.#method,
           headers: this.#headers,
           body: body ?? undefined,
+          credentials: this.withCredentials ? "include" : "same-origin",
         });
         this.status = res.status;
         this.statusText = res.statusText;
         this.responseURL = res.url;
         this.#resHeaders = res.headers;
+
         const buf = await res.arrayBuffer();
-        const txt = new TextDecoder().decode(buf);
+        const charset = /charset=["']?([\w-]+)/i.exec(
+          res.headers.get("content-type") ?? "",
+        )?.[1];
+        let txt: string;
+        try {
+          txt = new TextDecoder(charset ?? "utf-8").decode(buf);
+        } catch {
+          txt = new TextDecoder("utf-8").decode(buf);
+        }
+
         this.responseText = txt;
         if (this.responseType === "arraybuffer") this.response = buf;
         else if (this.responseType === "json") {
@@ -800,6 +1139,7 @@ function installMocks(win: any) {
         this.#fire("loadend");
       } catch {
         this.readyState = 4;
+        this.#fire("readystatechange");
         this.#fire("error");
         this.#fire("loadend");
       }
@@ -833,14 +1173,296 @@ function installMocks(win: any) {
       }
     });
   };
+
+  // 13. 獨立 vm context 的 Web Worker 與記憶體版 IndexedDB
+  win.Worker = class MockWorker {
+    onmessage: ((e: any) => void) | null = null;
+    onerror: ((e: any) => void) | null = null;
+    #listeners = new Map<string, Set<Function>>();
+    #workerListeners = new Map<string, Set<Function>>();
+    #workerSelf: any;
+    #ready: Promise<void>;
+    #terminated = false;
+
+    constructor(rawUrl: string) {
+      const absUrl = new URL(String(rawUrl), win.location.href).href;
+      guardPageRequest(win, new URL(absUrl));
+
+      const workerSelf: any = {
+        location: new URL(absUrl),
+        navigator: win.navigator,
+        console: win.console,
+        fetch: (...args: any[]) => win.fetch(...args),
+        XMLHttpRequest: win.XMLHttpRequest,
+        AbortController: win.AbortController ?? globalThis.AbortController,
+        AbortSignal: win.AbortSignal ?? globalThis.AbortSignal,
+        Blob: win.Blob ?? globalThis.Blob,
+        FormData: win.FormData ?? globalThis.FormData,
+        crypto: win.crypto ?? globalThis.crypto,
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+        setTimeout: win.setTimeout.bind(win),
+        clearTimeout: win.clearTimeout.bind(win),
+        setInterval: win.setInterval.bind(win),
+        clearInterval: win.clearInterval.bind(win),
+        Promise: win.Promise ?? globalThis.Promise,
+        URL: win.URL ?? globalThis.URL,
+        URLSearchParams: win.URLSearchParams ?? globalThis.URLSearchParams,
+        Headers: win.Headers ?? globalThis.Headers,
+        Request: win.Request ?? globalThis.Request,
+        Response: win.Response ?? globalThis.Response,
+        TextEncoder: win.TextEncoder ?? globalThis.TextEncoder,
+        TextDecoder: win.TextDecoder ?? globalThis.TextDecoder,
+        indexedDB: win.indexedDB,
+        onmessage: null,
+        onerror: null,
+        addEventListener: (type: string, cb: any) => {
+          if (typeof cb !== "function") return;
+          if (!this.#workerListeners.has(type)) this.#workerListeners.set(type, new Set());
+          this.#workerListeners.get(type)!.add(cb);
+        },
+        removeEventListener: (type: string, cb: any) => {
+          this.#workerListeners.get(type)?.delete(cb);
+        },
+        postMessage: (data: any) => {
+          if (data?.error) {
+            console.error("[Worker回傳錯誤]:", data.error);
+          }
+          if (this.#terminated) return;
+          queueMicrotask(() => {
+            if (this.#terminated) return;
+            const ev = { data, target: this, currentTarget: this };
+            try { this.onmessage?.(ev); } catch (e) { console.error("[Worker onmessage錯誤]:", e); }
+            for (const cb of [...(this.#listeners.get("message") ?? [])]) {
+              try { cb.call(this, ev); } catch (e) { console.error("[Worker監聽錯誤]:", e); }
+            }
+          });
+        },
+        close: () => this.terminate(),
+      };
+
+      workerSelf.self = workerSelf;
+      workerSelf.globalThis = workerSelf;
+      workerSelf.window = workerSelf;
+      this.#workerSelf = workerSelf;
+
+      pendingNet++;
+      this.#ready = (async () => {
+        try {
+          const res = await doFetch(absUrl, {}, jar);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const code = await decodeBody(res);
+          vm.runInContext(code, vm.createContext(workerSelf), { filename: absUrl });
+        } catch (e) {
+          console.error(`[Worker載入失敗] ${absUrl}:`, e);
+          const errEv = { message: String(e), error: e };
+          this.onerror?.(errEv);
+          for (const cb of [...(this.#listeners.get("error") ?? [])]) {
+            try { cb.call(this, errEv); } catch {}
+          }
+        } finally {
+          setTimeout(() => { pendingNet--; }, 50);
+        }
+      })();
+    }
+
+    addEventListener(type: string, cb: any) {
+      if (typeof cb !== "function") return;
+      if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
+      this.#listeners.get(type)!.add(cb);
+    }
+
+    removeEventListener(type: string, cb: any) {
+      this.#listeners.get(type)?.delete(cb);
+    }
+
+    dispatchEvent(ev: any) {
+      for (const cb of [...(this.#listeners.get(ev.type) ?? [])]) {
+        try { cb.call(this, ev); } catch {}
+      }
+      return true;
+    }
+
+    postMessage(data: any) {
+      if (this.#terminated) return;
+      this.#ready.then(() => {
+        if (this.#terminated) return;
+        const ev = { data, target: this.#workerSelf, currentTarget: this.#workerSelf };
+        try { this.#workerSelf.onmessage?.(ev); } catch (e) { console.error("[Worker內部onmessage錯誤]:", e); }
+        for (const cb of [...(this.#workerListeners.get("message") ?? [])]) {
+          try { cb.call(this.#workerSelf, ev); } catch (e) { console.error("[Worker內部監聽錯誤]:", e); }
+        }
+      });
+    }
+
+    terminate() {
+      this.#terminated = true;
+    }
+  };
+
+  if (!win.indexedDB) {
+    const stores = new Map<string, Map<any, any>>();
+    const makeReq = (result: any = undefined) => {
+      const req: any = {
+        result,
+        error: null,
+        onsuccess: null,
+        onerror: null,
+        addEventListener(type: string, cb: Function) {
+          if (type === "success") this.onsuccess = cb;
+          if (type === "error") this.onerror = cb;
+        },
+        removeEventListener() {},
+      };
+      queueMicrotask(() => req.onsuccess?.({ target: req }));
+      return req;
+    };
+    const makeStore = (name: string) => {
+      if (!stores.has(name)) stores.set(name, new Map());
+      const map = stores.get(name)!;
+      return {
+        name,
+        createIndex: () => ({}),
+        index: () => ({ get: () => makeReq(undefined), getAll: () => makeReq([]) }),
+        get: (k: any) => makeReq(map.get(k)),
+        getAll: () => makeReq([...map.values()]),
+        getAllKeys: () => makeReq([...map.keys()]),
+        put: (v: any, k?: any) => { map.set(k ?? v?.id ?? Math.random(), v); return makeReq(k); },
+        add: (v: any, k?: any) => { map.set(k ?? v?.id ?? Math.random(), v); return makeReq(k); },
+        delete: (k: any) => { map.delete(k); return makeReq(undefined); },
+        clear: () => { map.clear(); return makeReq(undefined); },
+        openCursor: () => makeReq(null),
+      };
+    };
+    const fakeDB: any = {
+      objectStoreNames: {
+        contains: (n: string) => stores.has(n),
+        get length() { return stores.size; },
+      },
+      createObjectStore: (n: string) => makeStore(n),
+      deleteObjectStore: (n: string) => stores.delete(n),
+      transaction: (names: string | string[]) => {
+        const list = Array.isArray(names) ? names : [names];
+        const tx: any = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: (n: string) => makeStore(n || list[0]),
+          abort() {},
+        };
+        queueMicrotask(() => tx.oncomplete?.({ target: tx }));
+        return tx;
+      },
+      close() {},
+    };
+    win.indexedDB = {
+      open: () => {
+        const tx: any = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: (n: string) => makeStore(n),
+          abort() {},
+        };
+        const req: any = {
+          result: fakeDB,
+          transaction: tx,
+          readyState: "pending",
+          error: null,
+          onsuccess: null,
+          onerror: null,
+          onupgradeneeded: null,
+          addEventListener(type: string, cb: Function) {
+            if (type === "success") this.onsuccess = cb;
+            if (type === "error") this.onerror = cb;
+            if (type === "upgradeneeded") this.onupgradeneeded = cb;
+          },
+          removeEventListener() {},
+        };
+        queueMicrotask(() => {
+          req.readyState = "done";
+          req.onupgradeneeded?.({ target: req, oldVersion: 0, newVersion: 1 });
+          tx.oncomplete?.({ target: tx });
+          req.onsuccess?.({ target: req });
+        });
+        return req;
+      },
+      deleteDatabase: () => makeReq(undefined),
+    };
+  }
+
+  // 14. 容錯處理非標準 CSS 選擇器（如 vue-meta 的 __dangerouslyDisableSanitizersByTagID）
+  for (const Proto of [win.Element?.prototype, win.Document?.prototype, win.DocumentFragment?.prototype]) {
+    if (!Proto?.querySelectorAll) continue;
+    const origQSA = Proto.querySelectorAll;
+    Proto.querySelectorAll = function (selector: string) {
+      try {
+        return origQSA.call(this, selector);
+      } catch {
+        return win.document.createDocumentFragment().childNodes;
+      }
+    };
+  }
+
+  // 15. 防止 CustomElement 重複註冊拋錯（如 lite-youtube）
+  if (win.customElements?.define) {
+    const origDefine = win.customElements.define.bind(win.customElements);
+    win.customElements.define = (name: string, constructor: any, options?: any) => {
+      if (!win.customElements.get(name)) {
+        origDefine(name, constructor, options);
+      }
+    };
+  }
+  
+  // 16. 攔截 el.onclick = fn 屬性賦值，補標可點擊記號
+const onclickDesc = Object.getOwnPropertyDescriptor(win.HTMLElement.prototype, "onclick");
+if (onclickDesc?.set) {
+  Object.defineProperty(win.HTMLElement.prototype, "onclick", {
+    get: onclickDesc.get,
+    set(fn: any) {
+      if (typeof fn === "function") this.setAttribute?.("data-has-click", "");
+      onclickDesc.set!.call(this, fn);
+    },
+    configurable: true,
+  });
+}
+
+// 17. 模擬基本排版幾何屬性，讓無窮捲動與可見度偵測能通過檢查
+const defineMetric = (proto: any, prop: string, val: number) => {
+  const desc = Object.getOwnPropertyDescriptor(proto, prop);
+  Object.defineProperty(proto, prop, {
+    get() {
+      const orig = desc?.get?.call(this);
+      return orig || val;
+    },
+    configurable: true,
+  });
+};
+defineMetric(win.HTMLElement.prototype, "scrollHeight", 2400);
+defineMetric(win.HTMLElement.prototype, "clientHeight", 800);
+defineMetric(win.HTMLElement.prototype, "offsetHeight", 40);
+
+const origOffsetParent = Object.getOwnPropertyDescriptor(win.HTMLElement.prototype, "offsetParent");
+Object.defineProperty(win.HTMLElement.prototype, "offsetParent", {
+  get() {
+    const orig = origOffsetParent?.get?.call(this);
+    if (orig !== undefined && orig !== null) return orig;
+    if ((this as HTMLElement).style?.display === "none") return null;
+    return (this as HTMLElement).parentElement || win.document.body;
+  },
+  configurable: true,
+});
+
+
 }
 
 // ── 抓取、渲染 ─────────────────────────────────────────────────
 async function createRenderedWindow(
   targetUrl: string,
+  jar: CookieJar,
   init: FetchInit = {},
 ): Promise<Window> {
-  const res = await doFetch(targetUrl, init);
+  const res = await doFetch(targetUrl, init, jar);
   const finalUrl = res.url || targetUrl;
   const ctype = (res.headers.get("content-type") ?? "text/html").toLowerCase();
 
@@ -852,7 +1474,7 @@ async function createRenderedWindow(
   let html = await decodeBody(res);
   let preloadedScripts: string[] = [];
   if (/html|xml/.test(ctype)) {
-    const inlined = await inlineScripts(html, finalUrl);
+    const inlined = await inlineScripts(html, finalUrl, jar);
     html = inlined.html;
     preloadedScripts = inlined.scripts;
   } else {
@@ -876,12 +1498,13 @@ async function createRenderedWindow(
     },
   } as any);
 
+
   win.addEventListener("error", (e: any) =>
     console.error("[頁面報錯]:", e.message, e.error)
   );
   win.console.error = (...args: unknown[]) => console.error("[Console錯誤]:", ...args);
 
-  installMocks(win);
+  installMocks(win, jar);
   try {
     if (!win.global) Object.defineProperty(win, "global", { get: () => win, configurable: true });
     if (!win.self) Object.defineProperty(win, "self", { get: () => win, configurable: true });
@@ -899,10 +1522,9 @@ async function createRenderedWindow(
   await waitSettled(win);
   try {
     win.document.dispatchEvent(new win.Event("visibilitychange"));
-    win.dispatchEvent(new win.Event("scroll"));
     win.dispatchEvent(new win.Event("resize"));
   } catch {}
-  await waitSettled(win, 3_000);
+  if ((win as any).__hasInfiniteScroll) await triggerScrollLoad(win);
   return win;
 }
 
@@ -914,7 +1536,7 @@ function fillForm(form: HTMLFormElement, fields: URLSearchParams) {
     if (["submit", "button", "image", "reset", "file"].includes(type)) return;
     const vals = fields.getAll(el.name);
     if (type === "checkbox" || type === "radio") {
-      el.checked = vals.includes(el.value);
+      el.checked = vals.includes(el.value || "on");
     } else if (type === "select-multiple") {
       for (const o of Array.from(el.options) as any[]) o.selected = vals.includes(o.value);
     } else if (fields.has(el.name)) {
@@ -924,6 +1546,14 @@ function fillForm(form: HTMLFormElement, fields: URLSearchParams) {
 }
 
 function isClickable(el: Element): boolean {
+  if (el.hasAttribute("data-has-click")) {
+    if (
+      (el.textContent ?? "").trim().length > 60 ||
+      el.querySelector("a, button, input, form")
+    ) {
+      return false;
+    }
+  }
   const tag = el.tagName;
   if (tag === "A") {
     const h = (el.getAttribute("href") ?? "").trim();
@@ -963,27 +1593,32 @@ async function submitForm(
   for (const [k, v] of params) if (!k.startsWith("__")) fields.append(k, v);
   fillForm(form, fields);
 
+  const formWin = (form.ownerDocument.defaultView as any) || win;
   const notCanceled = form.dispatchEvent(
-    new win.Event("submit", { bubbles: true, cancelable: true }),
+    new formWin.Event("submit", { bubbles: true, cancelable: true }),
   );
   await waitSettled(win);
 
   const action = form.getAttribute("action")?.trim() ?? "";
   if (!notCanceled || /^javascript:/i.test(action)) return win;
 
-  const actionUrl = new URL(action || win.location.href, win.location.href);
+  const loc = form.ownerDocument.location?.href ?? "";
+  const formBaseUrl = /^https?:/i.test(loc) ? loc : win.location.href;
+  const actionUrl = new URL(action || formBaseUrl, formBaseUrl);
+  
   if (!/^https?:$/.test(actionUrl.protocol)) return win;
 
+  const jar = jarFor(sid);
   const method = (form.getAttribute("method") ?? "get").toLowerCase();
   let next: Window;
   if (method === "post") {
-    next = await createRenderedWindow(actionUrl.href, {
+    next = await createRenderedWindow(actionUrl.href, jar, {
       method: "POST",
       body: fields.toString(),
     });
   } else {
     actionUrl.search = fields.toString();
-    next = await createRenderedWindow(actionUrl.href);
+    next = await createRenderedWindow(actionUrl.href, jar);
   }
   await setSession(sid, next);
   return next;
@@ -1011,6 +1646,18 @@ function renderProxyHtml(win: Window, sid: string): Response {
   const cloneDoc = doc.cloneNode(true) as Document;
   const baseUrl = win.location.href;
 
+  const anchorEl = cloneDoc.querySelector("[data-scroll-anchor]");
+  if (anchorEl) {
+    const p = cloneDoc.createElement("p");
+    const a = cloneDoc.createElement("a");
+    a.setAttribute("id", "__more");
+    a.setAttribute("name", "__more");
+    a.textContent = "── ▼ 新載入內容 ──";
+    p.appendChild(a);
+    anchorEl.before(p);
+  }
+
+
   // 0. 展開 <iframe> 內部文件（讓終端機瀏覽器也能直接看到並操作框架內的動態內容）
   const origIframes = Array.from(doc.querySelectorAll("iframe"));
   const cloneIframes = Array.from(cloneDoc.querySelectorAll("iframe"));
@@ -1034,16 +1681,13 @@ function renderProxyHtml(win: Window, sid: string): Response {
       target.remove();
     } else if (/^https?:/i.test(frameUrl) && frameUrl !== baseUrl) {
       const link = cloneDoc.createElement("a");
-      link.href = `/?url=${encodeURIComponent(frameUrl)}`;
+      link.href = `/?__sid=${sid}&url=${encodeURIComponent(frameUrl)}`;
       link.textContent = `[內嵌框架: ${origFrame.title || frameUrl}]`;
       target.replaceWith(link);
     } else {
       target.remove();
     }
   });
-
-  // 清理主文件與剛展開的 iframe 裡的殘留腳本
-  cloneDoc.querySelectorAll("script, noscript, meta[charset], meta[http-equiv]").forEach((e) => e.remove());
 
   // 1. 超連結
   cloneDoc.querySelectorAll("a[href]").forEach((a) => {
@@ -1069,7 +1713,10 @@ function renderProxyHtml(win: Window, sid: string): Response {
     form.setAttribute("method", "GET");
     form.removeAttribute("enctype");
     form.removeAttribute("target");
-    form.prepend(mkHidden("__sid", sid), mkHidden("__form", form.getAttribute("data-proxy-form")!));
+    form.prepend(
+      mkHidden("__sid", sid),
+      mkHidden("__form", form.getAttribute("data-proxy-form")!),
+    );
   });
 
   // 3. 按鈕 → 實體連結
@@ -1093,6 +1740,19 @@ function renderProxyHtml(win: Window, sid: string): Response {
     el.replaceWith(link);
   });
 
+  // 4. 合併清理腳本、樣式與隱藏元素（保留 aria-hidden 避免對話框開啟時誤刪整頁內容）
+  cloneDoc
+    .querySelectorAll(
+      'script, noscript, style, link[rel="stylesheet"], meta[charset], meta[http-equiv], [hidden], .modern-browser',
+    )
+    .forEach((e) => e.remove());
+
+  cloneDoc.querySelectorAll("[style]").forEach((el) => {
+    if (/display\s*:\s*none/i.test(el.getAttribute("style") ?? "")) {
+      el.remove();
+    }
+  });
+
   if (!cloneDoc.body?.textContent?.trim()) {
     const targetEl = doc.querySelector("#app") || doc.body;
     const cleanHtml = (targetEl?.innerHTML ?? "")
@@ -1103,6 +1763,17 @@ function renderProxyHtml(win: Window, sid: string): Response {
     console.error("[空白頁面 #app 結構]:", cleanHtml.slice(0, 2000));
     const p = cloneDoc.createElement("p");
     p.textContent = `[空白頁面: ${baseUrl} | origIframes: ${origIframes.length}]`;
+    cloneDoc.body?.appendChild(p);
+  }
+
+  
+
+  if ((win as any).__hasInfiniteScroll || typeof win.onscroll === "function") {
+    const moreLink = cloneDoc.createElement("a");
+    moreLink.setAttribute("href", `/?__sid=${sid}&__scroll=1`);
+    moreLink.textContent = "[⚡向下捲動 / 載入更多]";
+    const p = cloneDoc.createElement("p");
+    p.appendChild(moreLink);
     cloneDoc.body?.appendChild(p);
   }
 
@@ -1117,11 +1788,15 @@ function redirectToSession(sid: string): Response {
 
 // ── 伺服器 ─────────────────────────────────────────────────────
 Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
-  if (req.headers.has("sec-fetch-site")) return text("Forbidden", 403);
+  const fetchSite = req.headers.get("sec-fetch-site");
+  if (fetchSite && fetchSite !== "none" && fetchSite !== "same-origin") {
+    return text("Forbidden", 403);
+  }
   const host = req.headers.get("host");
   if (host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`) {
     return text("Forbidden", 403);
   }
+
 
   const reqUrl = new URL(req.url);
   if (reqUrl.pathname !== "/") return text("Not Found", 404);
@@ -1144,7 +1819,7 @@ Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
         return text("網址格式錯誤", 400);
       }
       if (!/^https?:$/.test(u.protocol)) return text("只支援 http/https", 400);
-      win = await createRenderedWindow(u.href);
+      win = await createRenderedWindow(u.href, jarFor(sid));
       await setSession(sid, win);
     }
 
@@ -1154,17 +1829,37 @@ Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
 
     if (clickIdx !== null) {
       const el = findInDocs(win, `[data-proxy-id="${clickIdx}"]`) as HTMLElement | null;
+      let jumpToMore = false;
       if (el) {
+        const label = (el.textContent ?? "").trim();
+        const isLoadMore =
+          /load\s*more|show\s*more|載入更多|更多/i.test(label) ||
+          el.classList.contains("load-more");
+        const before = isLoadMore ? snapshotPopulatedBlocks(win) : null;
+
         el.click();
         await waitSettled(win);
+        if (isLoadMore) await triggerScrollLoad(win, false);
+        if (before) jumpToMore = markFirstNewBlock(win, before);
       }
-      return redirectToSession(sid);
+      return jumpToMore
+        ? new Response(null, { status: 303, headers: { location: `/?__sid=${sid}#__more` } })
+        : redirectToSession(sid);
     }
+
+    if (params.get("__scroll") === "1") {
+      const hasNew = await triggerScrollLoad(win, true);
+      return hasNew
+        ? new Response(null, { status: 303, headers: { location: `/?__sid=${sid}#__more` } })
+        : redirectToSession(sid);
+    }
+
 
     if (formIdx !== null) {
       await submitForm(win, sid, formIdx, params);
       return redirectToSession(sid);
     }
+
 
     return renderProxyHtml(win, sid);
   } catch (err) {
