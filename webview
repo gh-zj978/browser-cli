@@ -1,8 +1,15 @@
-#! /bin/bash
+#!/bin/bash
 DENO_TS_FILE="$HOME/render-proxy.ts"
-#deno run --allow-net --allow-env $DENO_TS_FILE >/dev/null 2>&1 &
-deno run --allow-net --allow-env $DENO_TS_FILE &
+DENO_FLAGS="--no-prompt --allow-net --allow-env=WS_NO_BUFFER_UTIL,WS_NO_UTF_8_VALIDATE"
+
+if [ -n "$DEBUG" ]; then
+  deno run $DENO_FLAGS "$DENO_TS_FILE" &
+else
+  deno run $DENO_FLAGS "$DENO_TS_FILE" >/dev/null 2>&1 &
+fi
+
 DENO_PROC=$!
+trap 'kill "$DENO_PROC" 2>/dev/null' EXIT
+
 sleep 1
 w3m "http://127.0.0.1:5555/?url=${1}"
-kill $DENO_PROC
