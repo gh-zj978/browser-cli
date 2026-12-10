@@ -405,6 +405,10 @@ async function inlineScripts(html: string, baseUrl: string, jar?: CookieJar) {
       : out + extra;
   }
 
+
+  // 在 inlineScripts 的 out 處理階段加入：
+  out = out.replace(/<link\b[^>]*\brel\s*=\s*["']?modulepreload["']?[^>]*>/gi, "");
+
   return { html: out, scripts };
 }
 
@@ -469,19 +473,65 @@ function installMocks(win: any, jar = new CookieJar()) {
     }
   }
 
-  // 3. Canvas / WebGL
-  Object.defineProperty(win.HTMLCanvasElement.prototype, "getContext", {
-    value: () => ({
-      fillText: () => {},
-      fillRect: () => {},
-      measureText: () => ({ width: 10 }),
-      getImageData: () => ({ data: new Uint8ClampedArray(16) }),
-      getExtension: () => null,
-      getSupportedExtensions: () => [],
-      getParameter: () => "Mali-G715",
-    }),
-    configurable: true,
-  });
+  // 3. Canvas / WebGL（無論 getContext 傳入什麼參數，一律回傳完整 2D + WebGL 聯集 Mock）
+  if (win.HTMLCanvasElement?.prototype) {
+    const createGrad = () => ({ addColorStop() {} });
+    Object.defineProperty(win.HTMLCanvasElement.prototype, "getContext", {
+      value: function () {
+        return {
+          canvas: this,
+          fillStyle: "#000000",
+          strokeStyle: "#000000",
+          font: "10px sans-serif",
+          fillText() {},
+          strokeText() {},
+          fillRect() {},
+          clearRect() {},
+          strokeRect() {},
+          measureText: (t: string) => ({ width: (t?.length ?? 1) * 8 }),
+          getImageData: (_x = 0, _y = 0, w = 1, h = 1) => ({
+            data: new Uint8ClampedArray(Math.max(16, w * h * 4)),
+            width: w,
+            height: h,
+          }),
+          putImageData() {},
+          createImageData: (w = 1, h = 1) => ({
+            data: new Uint8ClampedArray(Math.max(16, w * h * 4)),
+            width: w,
+            height: h,
+          }),
+          createLinearGradient: createGrad,
+          createRadialGradient: createGrad,
+          createConicGradient: createGrad,
+          createPattern: () => ({}),
+          beginPath() {},
+          closePath() {},
+          moveTo() {},
+          lineTo() {},
+          bezierCurveTo() {},
+          quadraticCurveTo() {},
+          arc() {},
+          rect() {},
+          fill() {},
+          stroke() {},
+          clip() {},
+          save() {},
+          restore() {},
+          scale() {},
+          rotate() {},
+          translate() {},
+          transform() {},
+          setTransform() {},
+          drawImage() {},
+          getExtension: () => null,
+          getSupportedExtensions: () => [],
+          getParameter: () => "Mali-G715",
+        };
+      },
+      configurable: true,
+    });
+  }
+
 
   // 4. AudioContext / OfflineAudioContext
   const MockAudioCtx = class {
@@ -1454,6 +1504,108 @@ Object.defineProperty(win.HTMLElement.prototype, "offsetParent", {
 });
 
 
+  // 18. 補齊 ElementInternals（Lit / Shoelace / 現代 Web Components 必備）
+  if (win.HTMLElement?.prototype && !win.HTMLElement.prototype.attachInternals) {
+    win.HTMLElement.prototype.attachInternals = function () {
+      const states = new Set<string>();
+      return {
+        shadowRoot: this.shadowRoot ?? null,
+        form: this.closest?.("form") ?? null,
+        states: {
+          add: (s: string) => states.add(s),
+          delete: (s: string) => states.delete(s),
+          has: (s: string) => states.has(s),
+          clear: () => states.clear(),
+          get size() { return states.size; },
+          [Symbol.iterator]: () => states[Symbol.iterator](),
+        },
+        willValidate: false,
+        validity: {
+          badInput: false, customError: false, patternMismatch: false,
+          rangeOverflow: false, rangeUnderflow: false, stepMismatch: false,
+          tooLong: false, tooShort: false, typeMismatch: false,
+          valueMissing: false, valid: true,
+        },
+        validationMessage: "",
+        labels: [],
+        setFormValue() {},
+        setValidity() {},
+        checkValidity: () => true,
+        reportValidity: () => true,
+        // ARIA mixin 屬性（元件常直接讀取或賦值）
+        role: null,
+        ariaAtomic: null, ariaAutoComplete: null, ariaBusy: null,
+        ariaChecked: null, ariaColCount: null, ariaColIndex: null,
+        ariaColSpan: null, ariaCurrent: null, ariaDisabled: null,
+        ariaExpanded: null, ariaHasPopup: null, ariaHidden: null,
+        ariaInvalid: null, ariaKeyShortcuts: null, ariaLabel: null,
+        ariaLevel: null, ariaLive: null, ariaModal: null,
+        ariaMultiLine: null, ariaMultiSelectable: null, ariaOrientation: null,
+        ariaPlaceholder: null, ariaPosInSet: null, ariaPressed: null,
+        ariaReadOnly: null, ariaRelevant: null, ariaRequired: null,
+        ariaRoleDescription: null, ariaRowCount: null, ariaRowIndex: null,
+        ariaRowSpan: null, ariaSelected: null, ariaSetSize: null,
+        ariaSort: null, ariaValueMax: null, ariaValueMin: null,
+        ariaValueNow: null, ariaValueText: null,
+      };
+    };
+  }
+
+
+  // 19. 防止 Lit/WebComponents 將 undefined 賦值給 input.type 導致 Happy DOM 內部崩潰
+  const inputTypeDesc = Object.getOwnPropertyDescriptor(win.HTMLInputElement?.prototype, "type");
+  if (inputTypeDesc?.set) {
+    Object.defineProperty(win.HTMLInputElement.prototype, "type", {
+      get: inputTypeDesc.get,
+      set(val: any) {
+        inputTypeDesc.set!.call(this, val == null ? "text" : String(val));
+      },
+      configurable: true,
+    });
+  }
+
+
+  // 21. 橋接 Deno 原生全域 API、保護 Google Closure 命名空間 _、並攔截 JS 頁面跳轉
+  if (!win.structuredClone && typeof globalThis.structuredClone === "function") {
+    win.structuredClone = globalThis.structuredClone;
+  }
+  if (!win.queueMicrotask && typeof globalThis.queueMicrotask === "function") {
+    win.queueMicrotask = globalThis.queueMicrotask;
+  }
+
+  let _googleNs: any = { _DumpException() {} };
+  try {
+    Object.defineProperty(win, "_", {
+      get: () => _googleNs,
+      set(val: any) {
+        _googleNs = val && typeof val === "object" ? val : {};
+        if (typeof _googleNs._DumpException !== "function") {
+          _googleNs._DumpException = () => {};
+        }
+      },
+      configurable: true,
+    });
+  } catch {}
+
+  // 攔截 location.assign / location.replace，記錄 JS 觸發的跳轉目標
+  const recordNav = (url: string) => {
+    try {
+      const abs = new URL(String(url), win.location.href).href;
+      if (/^https?:/.test(abs) && abs !== win.location.href) {
+        (win as any).__pendingNavUrl = abs;
+      }
+    } catch {}
+  };
+  try {
+    win.location.assign = (url: string) => recordNav(url);
+    win.location.replace = (url: string) => recordNav(url);
+  } catch {}
+
+
+
+
+
+
 }
 
 // ── 抓取、渲染 ─────────────────────────────────────────────────
@@ -1599,16 +1751,27 @@ async function submitForm(
   );
   await waitSettled(win);
 
+  const jar = jarFor(sid);
+
+  // 若表單的 JS submit 監聽器呼叫了 location.assign / replace，直接跟隨跳轉
+  const jsNavUrl = (win as any).__pendingNavUrl;
+  if (jsNavUrl) {
+    delete (win as any).__pendingNavUrl;
+    const next = await createRenderedWindow(jsNavUrl, jar);
+    await setSession(sid, next);
+    return next;
+  }
+
   const action = form.getAttribute("action")?.trim() ?? "";
-  if (!notCanceled || /^javascript:/i.test(action)) return win;
+if (/^javascript:/i.test(action)) return win;
+if (!notCanceled && !action) return win;
+
 
   const loc = form.ownerDocument.location?.href ?? "";
   const formBaseUrl = /^https?:/i.test(loc) ? loc : win.location.href;
   const actionUrl = new URL(action || formBaseUrl, formBaseUrl);
-  
   if (!/^https?:$/.test(actionUrl.protocol)) return win;
 
-  const jar = jarFor(sid);
   const method = (form.getAttribute("method") ?? "get").toLowerCase();
   let next: Window;
   if (method === "post") {
@@ -1739,6 +1902,34 @@ function renderProxyHtml(win: Window, sid: string): Response {
     link.textContent = `[⚡${label}]`;
     el.replaceWith(link);
   });
+  
+    // 3.5 獨立 <svg> → 替換為可下載連結（避免無 CSS 時變成巨無霸圖示）
+  const svgBlobs: string[] = [];
+  cloneDoc.querySelectorAll("svg").forEach((svg) => {
+    // 若 svg 位於已被轉成按鈕的元素內，會在按鈕處理時自動清理，這裡跳過
+    if (svg.closest("[data-proxy-id]")) return;
+
+    // 補齊標準 xmlns 屬性，確保下載後的 .svg 檔案能被任何檢視器單獨開啟
+    if (!svg.getAttribute("xmlns")) {
+      svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    }
+
+    const label = (
+      svg.getAttribute("aria-label") ||
+      svg.querySelector("title")?.textContent?.trim() ||
+      svg.getAttribute("id") ||
+      svg.getAttribute("class")?.split(/\s+/)[0] ||
+      `graphic-${svgBlobs.length}`
+    ).replace(/\s+/g, " ");
+
+    const idx = svgBlobs.push(svg.outerHTML) - 1;
+    const link = cloneDoc.createElement("a");
+    link.setAttribute("href", `/?__sid=${sid}&__svg=${idx}`);
+    link.textContent = `[svg文件:${label}]`;
+    svg.replaceWith(link);
+  });
+  (win as any).__svgBlobs = svgBlobs;
+
 
   // 4. 合併清理腳本、樣式與隱藏元素（保留 aria-hidden 避免對話框開啟時誤刪整頁內容）
   cloneDoc
@@ -1827,6 +2018,20 @@ Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
       return text(`Usage: http://127.0.0.1:${PORT}/?url=https://example.com`, 400);
     }
 
+    const svgIdx = params.get("__svg");
+    if (svgIdx !== null) {
+      const blobs: string[] = (win as any).__svgBlobs ?? [];
+      const svgContent = blobs[Number(svgIdx)];
+      if (!svgContent) return text("SVG Not Found", 404);
+      return new Response(svgContent, {
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-disposition": `attachment; filename="page-svg-${svgIdx}.svg"`,
+        },
+      });
+    }
+
+
     if (clickIdx !== null) {
       const el = findInDocs(win, `[data-proxy-id="${clickIdx}"]`) as HTMLElement | null;
       let jumpToMore = false;
@@ -1839,6 +2044,13 @@ Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
 
         el.click();
         await waitSettled(win);
+        const jsNavUrl = (win as any).__pendingNavUrl;
+        if (jsNavUrl) {
+          delete (win as any).__pendingNavUrl;
+          const next = await createRenderedWindow(jsNavUrl, jarFor(sid));
+          await setSession(sid, next);
+          return redirectToSession(sid);
+        }
         if (isLoadMore) await triggerScrollLoad(win, false);
         if (before) jumpToMore = markFirstNewBlock(win, before);
       }
