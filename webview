@@ -12,4 +12,13 @@ DENO_PROC=$!
 trap 'kill "$DENO_PROC" 2>/dev/null' EXIT
 
 sleep 1
-w3m "http://127.0.0.1:5555/?url=${1}"
+
+if [ -n "$NO_W3M" ]; then
+  if [ $(which termux-open-url) ];then
+    termux-open-url "http://127.0.0.1:5555/?url=${1}"
+  fi
+  echo "用你的瀏覽器打開 [ http://127.0.0.1:5555/?url=${1} ] "
+  read -p "換行以終止 deno"
+else
+  w3m "http://127.0.0.1:5555/?url=${1}"
+fi
