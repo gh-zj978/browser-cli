@@ -13,7 +13,7 @@ globalThis.addEventListener("error", (e) => {
 
 const PORT = 5555;
 const UA =
-  "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36";
+  "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const FETCH_TIMEOUT_MS = 15_000;
 const SETTLE_TIMEOUT_MS = 15_000;
 const MAX_SESSIONS = 8;
