@@ -1,5 +1,5 @@
 import vm from "node:vm";
-import { Window } from "npm:happy-dom@20";
+import { Window } from "npm:happy-dom@21";
 
 // ── 全域保底：頁面腳本的錯誤不要讓 proxy 掛掉 ─────────────────────
 globalThis.addEventListener("unhandledrejection", (e) => {
