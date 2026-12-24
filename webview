@@ -1,6 +1,6 @@
 #!/bin/bash
 DENO_TS_FILE="$HOME/render-proxy.ts"
-DENO_FLAGS="--no-prompt --allow-net --allow-env=WS_NO_BUFFER_UTIL,WS_NO_UTF_8_VALIDATE"
+DENO_FLAGS="--no-prompt --allow-net --allow-env=WS_NO_BUFFER_UTIL,WS_NO_UTF_8_VALIDATE,SVG_DETAIL"
 
 if [ -n "$DEBUG" ]; then
   deno run $DENO_FLAGS "$DENO_TS_FILE" &
