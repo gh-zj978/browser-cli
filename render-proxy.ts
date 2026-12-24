@@ -1,5 +1,11 @@
 import vm from "node:vm";
-import { Window } from "npm:happy-dom@21";
+import {
+  type Document,
+  type Element,
+  type HTMLElement,
+  type HTMLFormElement,
+  Window,
+} from "npm:happy-dom@21";
 
 // ── 全域保底：頁面腳本的錯誤不要讓 proxy 掛掉 ─────────────────────
 globalThis.addEventListener("unhandledrejection", (e) => {
@@ -16,11 +22,20 @@ const UA =
   "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const FETCH_TIMEOUT_MS = 15_000;
 const SETTLE_TIMEOUT_MS = 15_000;
+const CLICK_SETTLE_TIMEOUT_MS = 3_000;
 const MAX_SESSIONS = 8;
 const CLICKABLE =
   "button, [onclick], [role='button'], input[type='button'], [data-has-click]";
 const BLOCKED_HOST =
   /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com)$/i;
+const MIN_SVG_SIZE_PX = 24;
+const SVG_DETAIL = (() => {
+  try {
+    return Deno.env.get("SVG_DETAIL") === "1";
+  } catch {
+    return false;
+  }
+})();
 
 const sessions = new Map<string, Window>();
 const jars = new Map<string, CookieJar>();
@@ -292,7 +307,7 @@ async function setSession(sid: string, win: Window) {
 }
 
 async function waitSettled(win: Window, timeoutMs = SETTLE_TIMEOUT_MS) {
-  let timer: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = Date.now() + timeoutMs;
   try {
     await Promise.race([
@@ -426,13 +441,20 @@ function installMocks(win: any, jar = new CookieJar()) {
   // 1. 排程 API
   win.requestIdleCallback = (cb: Function) =>
     setTimeout(() => cb({ timeRemaining: () => 50 }), 1);
+  win.requestAnimationFrame = (cb: Function) =>
+    setTimeout(() => cb(win.performance?.now?.() ?? performance.now()), 16);
+  win.cancelAnimationFrame = (id: ReturnType<typeof setTimeout>) =>
+    clearTimeout(id);
 
-  // 2. navigator 探針與 screen 尺寸同步（1280x800）
+  // 2. navigator 探針與 screen 尺寸同步（1280x800，統一為 Linux aarch64 桌面 Chrome 140）
   const mockNav: Record<string, any> = {
     webdriver: false,
     deviceMemory: 8,
     hardwareConcurrency: 8,
-    maxTouchPoints: 5,
+    maxTouchPoints: 0,
+    vendor: "Google Inc.",
+    productSub: "20030107",
+    platform: "Linux aarch64",
     pdfViewerEnabled: true,
     connection: { effectiveType: "4g", rtt: 50, downlink: 10 },
     getBattery: async () => ({ charging: true, level: 1 }),
@@ -441,13 +463,26 @@ function installMocks(win: any, jar = new CookieJar()) {
     permissions: { query: async () => ({ state: "prompt" }) },
     storage: { estimate: async () => ({ quota: 1073741824, usage: 0 }) },
     userAgentData: {
-      brands: [{ brand: "Chromium", version: "120" }],
-      mobile: true,
-      platform: "Android",
+      brands: [
+        { brand: "Chromium", version: "140" },
+        { brand: "Google Chrome", version: "140" },
+        { brand: "Not=A?Brand", version: "24" },
+      ],
+      mobile: false,
+      platform: "Linux",
       getHighEntropyValues: async () => ({
-        platform: "Android",
-        platformVersion: "14.0.0",
-        model: "Pixel 8",
+        architecture: "arm",
+        bitness: "64",
+        brands: [
+          { brand: "Chromium", version: "140" },
+          { brand: "Google Chrome", version: "140" },
+          { brand: "Not=A?Brand", version: "24" },
+        ],
+        mobile: false,
+        model: "",
+        platform: "Linux",
+        platformVersion: "6.8.0",
+        uaFullVersion: "140.0.0.0",
       }),
     },
   };
@@ -525,7 +560,32 @@ function installMocks(win: any, jar = new CookieJar()) {
           drawImage() {},
           getExtension: () => null,
           getSupportedExtensions: () => [],
-          getParameter: () => "Mali-G715",
+          getParameter: (pname: number) => {
+            switch (pname) {
+              case 0x1f00: // VENDOR
+              case 0x9245: // UNMASKED_VENDOR_WEBGL
+                return "Google Inc. (ARM)";
+              case 0x1f01: // RENDERER
+                return "WebKit WebGL";
+              case 0x9246: // UNMASKED_RENDERER_WEBGL
+                return "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)";
+              case 0x1f02: // VERSION
+                return "WebGL 1.0 (OpenGL ES 2.0 Chromium)";
+              case 0x8b8c: // SHADING_LANGUAGE_VERSION
+                return "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)";
+              case 0x0d33: // MAX_TEXTURE_SIZE
+              case 0x851c: // MAX_CUBE_MAP_TEXTURE_SIZE
+              case 0x84e8: // MAX_RENDERBUFFER_SIZE
+                return 16384;
+              case 0x8872: // MAX_TEXTURE_IMAGE_UNITS
+              case 0x8b4c: // MAX_VERTEX_TEXTURE_IMAGE_UNITS
+              case 0x8b4d: // MAX_COMBINED_TEXTURE_IMAGE_UNITS
+              case 0x8869: // MAX_VERTEX_ATTRIBS
+                return 16;
+              default:
+                return 0;
+            }
+          },
         };
       },
       configurable: true,
@@ -535,7 +595,17 @@ function installMocks(win: any, jar = new CookieJar()) {
 
   // 4. AudioContext / OfflineAudioContext
   const MockAudioCtx = class {
-    destination = {};
+    sampleRate: number;
+    state = "running";
+    destination = {
+      maxChannelCount: 2,
+      channelCount: 2,
+      numberOfInputs: 1,
+      numberOfOutputs: 0,
+    };
+    constructor(_channels?: number, _length?: number, sampleRate?: number) {
+      this.sampleRate = typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : 48000;
+    }
     createOscillator() {
       return { type: "triangle", frequency: { value: 0 }, connect: () => {}, start: () => {} };
     }
@@ -906,6 +976,16 @@ function installMocks(win: any, jar = new CookieJar()) {
     });
   };
 
+  const removeNativeSrc = (el: any) => {
+    const prev = suppressNativeSrc;
+    suppressNativeSrc = true;
+    try {
+      origRemoveAttr.call(el, "src");
+    } finally {
+      suppressNativeSrc = prev;
+    }
+  };
+
   const scheduleCustomLoad = (node: any, willConnect: boolean) => {
     if (!node || typeof node !== "object") return;
     const targets: any[] = [];
@@ -917,7 +997,7 @@ function installMocks(win: any, jar = new CookieJar()) {
       const rawSrc = el.__proxySrc || origGetAttr.call(el, "src");
       if (!rawSrc) continue;
       el.__proxySrc = rawSrc;
-      origRemoveAttr.call(el, "src");
+      removeNativeSrc(el);
 
       if ((willConnect || el.isConnected) && el.__proxyLoaded !== rawSrc) {
         el.__proxyLoaded = rawSrc;
@@ -936,7 +1016,7 @@ function installMocks(win: any, jar = new CookieJar()) {
       },
       set(val: string) {
         this.__proxySrc = String(val ?? "");
-        origRemoveAttr.call(this, "src");
+        removeNativeSrc(this);
         if (this.isConnected) scheduleCustomLoad(this, true);
       },
       configurable: true,
@@ -949,7 +1029,7 @@ function installMocks(win: any, jar = new CookieJar()) {
       name.toLowerCase() === "src"
     ) {
       this.__proxySrc = String(val ?? "");
-      origRemoveAttr.call(this, "src");
+      removeNativeSrc(this);
       if (this.isConnected) scheduleCustomLoad(this, true);
       return;
     }
@@ -1030,11 +1110,21 @@ function installMocks(win: any, jar = new CookieJar()) {
 
   // 10. 覆寫 window.fetch，繞過 Happy DOM 的嚴格 CORS 限制並自動維護 Cookie Jar
   win.fetch = async (input: any, init: any = {}) => {
+    const reqUrl = typeof input === "string" ? input : input?.url;
+    let absUrl: string;
+    let targetU: URL;
+    try {
+      absUrl = new URL(reqUrl, win.location.href).href;
+      targetU = new URL(absUrl);
+    } catch {
+      throw new TypeError("Failed to fetch");
+    }
+    if (!/^(https?|data|blob):$/.test(targetU.protocol)) {
+      throw new TypeError("Failed to fetch");
+    }
+
     pendingNet++;
     try {
-      const reqUrl = typeof input === "string" ? input : input?.url;
-      const absUrl = new URL(reqUrl, win.location.href).href;
-      const targetU = new URL(absUrl);
       if (BLOCKED_HOST.test(targetU.hostname)) {
         return new Response(null, { status: 204 });
       }
@@ -1042,8 +1132,12 @@ function installMocks(win: any, jar = new CookieJar()) {
       guardPageRequest(win, targetU);
 
       const headers = new Headers(init?.headers || input?.headers || {});
+      const method = (init?.method || input?.method || "GET").toUpperCase();
       if (!headers.has("User-Agent")) headers.set("User-Agent", UA);
       if (!headers.has("Referer")) headers.set("Referer", win.location.href);
+      if (!headers.has("Origin") && method !== "GET" && method !== "HEAD") {
+        headers.set("Origin", pageU.origin);
+      }
 
       const creds = init?.credentials ?? input?.credentials ?? "same-origin";
       const shouldSendCookie =
@@ -1055,14 +1149,14 @@ function installMocks(win: any, jar = new CookieJar()) {
       }
 
       const res = await fetch(absUrl, {
-        method: init?.method || input?.method || "GET",
+        method,
         headers,
         body: init?.body,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       jar.saveFromResponse(res, absUrl);
 
-      console.error(`[Fetch] ${init?.method || "GET"} ${res.status} ${absUrl}`);
+      console.error(`[Fetch] ${method} ${res.status} ${absUrl}`);
       if (!res.ok) {
         const errTxt = await res.clone().text().catch(() => "");
         console.error(`[Fetch錯誤內容]:`, errTxt.slice(0, 300));
@@ -1601,11 +1695,43 @@ Object.defineProperty(win.HTMLElement.prototype, "offsetParent", {
     win.location.replace = (url: string) => recordNav(url);
   } catch {}
 
-
-
-
-
-
+  // 22. 修正 Happy DOM getComputedStyle 未將絕對字級關鍵字（如 medium）換算為像素值
+  const origGetComputedStyle = win.getComputedStyle?.bind(win);
+  if (origGetComputedStyle) {
+    const FONT_SIZE_KW: Record<string, string> = {
+      "xx-small": "9px",
+      "x-small": "10px",
+      small: "13px",
+      medium: "16px",
+      large: "18px",
+      "x-large": "24px",
+      "xx-large": "32px",
+    };
+    win.getComputedStyle = (...args: any[]) => {
+      const cs = origGetComputedStyle(...args);
+      if (!cs || typeof cs !== "object") return cs;
+      return new Proxy(cs, {
+        get(target, prop) {
+          if (prop === "fontSize") {
+            const raw = String(Reflect.get(target, prop, target) ?? "").trim().toLowerCase();
+            return FONT_SIZE_KW[raw] ?? (raw || "16px");
+          }
+          if (prop === "getPropertyValue") {
+            return (name: string) => {
+              const val = target.getPropertyValue(name);
+              if (name.toLowerCase() === "font-size") {
+                const raw = String(val ?? "").trim().toLowerCase();
+                return FONT_SIZE_KW[raw] ?? (raw || "16px");
+              }
+              return val;
+            };
+          }
+          const val = Reflect.get(target, prop, target);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+    };
+  }
 }
 
 // ── 抓取、渲染 ─────────────────────────────────────────────────
@@ -1645,6 +1771,7 @@ async function createRenderedWindow(
       disableJavaScriptEvaluation: false,
       disableJavaScriptFileLoading: false,
       disableCSSFileLoading: true,
+      enableIframePageLoading: true,
       handleDisabledFileLoadingAsSuccess: true,
       suppressInsecureJavaScriptEnvironmentWarning: true,
     },
@@ -1830,7 +1957,13 @@ function renderProxyHtml(win: Window, sid: string): Response {
 
     const frameDoc = origFrame.contentDocument;
     const frameBodyHtml = frameDoc?.body?.innerHTML?.trim();
-    const frameUrl = origFrame.getAttribute("data-orig-src") || origFrame.src || "";
+    const rawFrameUrl = origFrame.getAttribute("data-orig-src") || origFrame.src || "";
+    let frameUrl = rawFrameUrl;
+    if (rawFrameUrl) {
+      try {
+        frameUrl = new URL(rawFrameUrl, baseUrl).href;
+      } catch {}
+    }
 
     if (frameBodyHtml) {
       const box = cloneDoc.createElement("div");
@@ -1844,6 +1977,7 @@ function renderProxyHtml(win: Window, sid: string): Response {
       target.remove();
     } else if (/^https?:/i.test(frameUrl) && frameUrl !== baseUrl) {
       const link = cloneDoc.createElement("a");
+      link.setAttribute("data-proxy-internal", "1");
       link.href = `/?__sid=${sid}&url=${encodeURIComponent(frameUrl)}`;
       link.textContent = `[內嵌框架: ${origFrame.title || frameUrl}]`;
       target.replaceWith(link);
@@ -1854,6 +1988,10 @@ function renderProxyHtml(win: Window, sid: string): Response {
 
   // 1. 超連結
   cloneDoc.querySelectorAll("a[href]").forEach((a) => {
+    if (a.hasAttribute("data-proxy-internal")) {
+      a.removeAttribute("data-proxy-internal");
+      return;
+    }
     const raw = (a.getAttribute("href") ?? "").trim();
     if (!raw || raw.startsWith("#") || /^(javascript|mailto|tel|data|blob):/i.test(raw)) return;
     try {
@@ -1903,11 +2041,56 @@ function renderProxyHtml(win: Window, sid: string): Response {
     el.replaceWith(link);
   });
   
+function parseSvgPx(val: string | null): number | null {
+  if (!val) return null;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$/i.exec(val);
+  return m ? Number(m[1]) : null;
+}
+
+function isDecorativeSvg(svg: Element): boolean {
+  if ((svg.getAttribute("aria-hidden") ?? "").trim().toLowerCase() === "true") {
+    return true;
+  }
+  const role = (svg.getAttribute("role") ?? "").trim().toLowerCase();
+  if (role === "presentation" || role === "none") {
+    return true;
+  }
+
+  let w = parseSvgPx(svg.getAttribute("width"));
+  let h = parseSvgPx(svg.getAttribute("height"));
+  const style = svg.getAttribute("style") ?? "";
+  if (w === null) {
+    const m = /(?:^|;)\s*width\s*:\s*([^;]+)/i.exec(style);
+    if (m) w = parseSvgPx(m[1]);
+  }
+  if (h === null) {
+    const m = /(?:^|;)\s*height\s*:\s*([^;]+)/i.exec(style);
+    if (m) h = parseSvgPx(m[1]);
+  }
+  if (w === null && h === null) {
+    const vb = (svg.getAttribute("viewBox") ?? "").trim().split(/[\s,]+/);
+    if (vb.length === 4) {
+      const vw = Number(vb[2]);
+      const vh = Number(vb[3]);
+      if (!Number.isNaN(vw) && !Number.isNaN(vh)) {
+        w = vw;
+        h = vh;
+      }
+    }
+  }
+
+  return (w !== null && w < MIN_SVG_SIZE_PX) || (h !== null && h < MIN_SVG_SIZE_PX);
+}
+
     // 3.5 獨立 <svg> → 替換為可下載連結（避免無 CSS 時變成巨無霸圖示）
   const svgBlobs: string[] = [];
   cloneDoc.querySelectorAll("svg").forEach((svg) => {
     // 若 svg 位於已被轉成按鈕的元素內，會在按鈕處理時自動清理，這裡跳過
     if (svg.closest("[data-proxy-id]")) return;
+    if (!SVG_DETAIL && isDecorativeSvg(svg)) {
+      svg.remove();
+      return;
+    }
 
     // 補齊標準 xmlns 屬性，確保下載後的 .svg 檔案能被任何檢視器單獨開啟
     if (!svg.getAttribute("xmlns")) {
@@ -2002,7 +2185,10 @@ Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
     let win = sessions.get(sid);
 
     if (targetUrl) {
-      if (!/^https?:\/\//i.test(targetUrl)) targetUrl = `https://${targetUrl}`;
+      const hasScheme =
+        /^[a-z][a-z0-9+.-]*:\/\//i.test(targetUrl) ||
+        /^(javascript|data|mailto|tel|blob|about|vbscript|file):/i.test(targetUrl);
+      if (!hasScheme) targetUrl = `https://${targetUrl}`;
       let u: URL;
       try {
         u = new URL(targetUrl);
@@ -2043,7 +2229,7 @@ Deno.serve({ hostname: "127.0.0.1", port: PORT }, async (req) => {
         const before = isLoadMore ? snapshotPopulatedBlocks(win) : null;
 
         el.click();
-        await waitSettled(win);
+        await waitSettled(win, CLICK_SETTLE_TIMEOUT_MS);
         const jsNavUrl = (win as any).__pendingNavUrl;
         if (jsNavUrl) {
           delete (win as any).__pendingNavUrl;
