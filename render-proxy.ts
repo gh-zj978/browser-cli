@@ -342,7 +342,7 @@ async function inlineScripts(html: string, baseUrl: string, jar?: CookieJar) {
   const fetched = await Promise.all(
     matches.map(async ([, attrs]) => {
       if (/\btype\s*=\s*["']?module["']?/i.test(attrs)) return null;
-      const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const srcMatch = /(?:^|\s)src\s*=\s*["']([^"']+)["']/i.exec(attrs);
       if (!srcMatch) return null;
       if (/challenges\.cloudflare\.com/i.test(srcMatch[1])) return null;
 
@@ -377,16 +377,16 @@ async function inlineScripts(html: string, baseUrl: string, jar?: CookieJar) {
   let lastIndex = 0;
 
   matches.forEach((m, i) => {
-    const [fullTag, attrs] = m;
+    const [fullTag, attrs, inlineBody] = m;
     const start = m.index!;
     out += html.slice(lastIndex, start);
     lastIndex = start + fullTag.length;
 
     if (/challenges\.cloudflare\.com/i.test(attrs)) return;
-    if (hasNoModule && /\btype\s*=\s*["']?module["']?/i.test(attrs) && /\bsrc\s*=/i.test(attrs)) {
+    if (hasNoModule && /\btype\s*=\s*["']?module["']?/i.test(attrs) && /(?:^|\s)src\s*=/i.test(attrs)) {
       return;
     }
-    const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    const srcMatch = /(?:^|\s)src\s*=\s*["']([^"']+)["']/i.exec(attrs);
     if (srcMatch) {
       try {
         const host = new URL(srcMatch[1].replace(/&amp;/g, "&"), baseUrl).hostname;
@@ -394,9 +394,17 @@ async function inlineScripts(html: string, baseUrl: string, jar?: CookieJar) {
       } catch {}
     }
 
-
     const js = fetched[i];
     if (js === null) {
+      // Happy DOM 執行內嵌 <script> 時會包在區域函式內，導致 var/function 無法掛到 window；
+      // 將經典 JS 內嵌腳本也轉由 win.eval() 執行，並保留原屬性以支援 document.currentScript
+      const typeMatch = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs);
+      const isClassicJs = !typeMatch || /^(text|application)\/javascript$/i.test(typeMatch[1]);
+      if (!srcMatch && isClassicJs && inlineBody.trim()) {
+        const idx = scripts.push(inlineBody) - 1;
+        out += `<script${attrs}>window.__execPreloaded(${idx})</script>`;
+        return;
+      }
       out += fullTag;
       return;
     }
@@ -441,10 +449,45 @@ function installMocks(win: any, jar = new CookieJar()) {
   // 1. 排程 API
   win.requestIdleCallback = (cb: Function) =>
     setTimeout(() => cb({ timeRemaining: () => 50 }), 1);
-  win.requestAnimationFrame = (cb: Function) =>
-    setTimeout(() => cb(win.performance?.now?.() ?? performance.now()), 16);
-  win.cancelAnimationFrame = (id: ReturnType<typeof setTimeout>) =>
-    clearTimeout(id);
+  // 將同一幀內的所有 rAF 合併到單一 16ms 計時器，避免 SPA/動畫庫爆量排程鎖死事件迴圈
+  let rafSeq = 1;
+  let rafFrames = 0;
+  let rafTimer: ReturnType<typeof setTimeout> | null = null;
+  const rafQueue = new Map<number, Function>();
+  const flushRaf = () => {
+    rafTimer = null;
+    if (rafQueue.size === 0 || rafFrames >= 120) {
+      rafQueue.clear();
+      return;
+    }
+    rafFrames++;
+    const ts = win.performance?.now?.() ?? performance.now();
+    const batch = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, cb] of batch) {
+      try {
+        cb(ts);
+      } catch (e) {
+        console.error("[rAF回呼錯誤]:", e);
+      }
+    }
+  };
+  win.requestAnimationFrame = (cb: Function) => {
+    if (typeof cb !== "function" || rafFrames >= 120) return 0;
+    const id = rafSeq++;
+    rafQueue.set(id, cb);
+    if (rafTimer === null) {
+      rafTimer = globalThis.setTimeout(flushRaf, 16);
+    }
+    return id;
+  };
+  win.cancelAnimationFrame = (id: number) => {
+    rafQueue.delete(id);
+    if (rafQueue.size === 0 && rafTimer !== null) {
+      globalThis.clearTimeout(rafTimer);
+      rafTimer = null;
+    }
+  };
 
   // 2. navigator 探針與 screen 尺寸同步（1280x800，統一為 Linux aarch64 桌面 Chrome 140）
   const mockNav: Record<string, any> = {
