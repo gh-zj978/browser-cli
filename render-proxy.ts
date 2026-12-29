@@ -206,16 +206,30 @@ function guardPageRequest(win: any, u: URL) {
 }
 
 
+function safeQSA<T = Element>(root: any, sel: string, win?: any): T[] {
+  if (!root) return [];
+  const saved = root.nodeType === 9 ? win?.__safeDocQSA : win?.__safeElQSA;
+  const tryCall = (fn: any): T[] | null => {
+    if (typeof fn !== "function") return null;
+    try {
+      return Array.from(fn.call(root, sel)) as T[];
+    } catch {
+      return null;
+    }
+  };
+  return tryCall(saved) ?? tryCall(root.querySelectorAll) ?? [];
+}
+
 function snapshotPopulatedBlocks(win: Window): Set<Element> {
-  return new Set(win.document.querySelectorAll("div, li, article, section, tr"));
+  return new Set(safeQSA<Element>(win.document, "div, li, article, section, tr", win));
 }
 
 
 function markFirstNewBlock(win: Window, before: Set<Element>): boolean {
-  win.document.querySelectorAll("[data-scroll-anchor]").forEach((el) =>
-    el.removeAttribute("data-scroll-anchor")
-  );
-  const firstNew = [...win.document.querySelectorAll("div, li, article, section, tr")].find(
+  for (const el of safeQSA<Element>(win.document, "[data-scroll-anchor]", win)) {
+    el.removeAttribute("data-scroll-anchor");
+  }
+  const firstNew = safeQSA<Element>(win.document, "div, li, article, section, tr", win).find(
     (el) => {
       if (before.has(el)) return false;
       if (el.closest("footer, [class*='footer'], nav, header, [class*='loading']")) return false;
@@ -447,6 +461,13 @@ function installMocks(win: any, jar = new CookieJar()) {
   } catch {}
 
   // 1. 排程 API
+  const origSetTimeout = win.setTimeout?.bind(win);
+  if (origSetTimeout) {
+    win.setTimeout = (cb: any, ms?: any, ...args: any[]) => {
+      if (typeof cb !== "function" && typeof cb !== "string") return 0;
+      return origSetTimeout(cb, ms, ...args);
+    };
+  }
   win.requestIdleCallback = (cb: Function) =>
     setTimeout(() => cb({ timeRemaining: () => 50 }), 1);
   // 將同一幀內的所有 rAF 合併到單一 16ms 計時器，避免 SPA/動畫庫爆量排程鎖死事件迴圈
@@ -488,6 +509,32 @@ function installMocks(win: any, jar = new CookieJar()) {
       rafTimer = null;
     }
   };
+  // 防止頁面 JS 的無窮 queueMicrotask 迴圈餓死 setTimeout / waitSettled 而卡死整個 proxy
+  const origQueueMicrotask = win.queueMicrotask?.bind(win);
+  if (origQueueMicrotask) {
+    let qmInTurn = 0;
+    let qmTotal = 0;
+    let qmResetScheduled = false;
+    win.queueMicrotask = (cb: VoidFunction) => {
+      if (typeof cb !== "function") return;
+      if (++qmTotal > 5000) return;
+      qmInTurn++;
+      if (!qmResetScheduled) {
+        qmResetScheduled = true;
+        globalThis.setTimeout(() => {
+          qmInTurn = 0;
+          qmResetScheduled = false;
+        }, 0);
+      }
+      if (qmInTurn > 200) {
+        globalThis.setTimeout(() => {
+          try { cb(); } catch (e) { console.error("[Microtask錯誤]:", e); }
+        }, 0);
+        return;
+      }
+      origQueueMicrotask(cb);
+    };
+  }
 
   // 2. navigator 探針與 screen 尺寸同步（1280x800，統一為 Linux aarch64 桌面 Chrome 140）
   const mockNav: Record<string, any> = {
@@ -593,6 +640,7 @@ function installMocks(win: any, jar = new CookieJar()) {
           fill() {},
           stroke() {},
           clip() {},
+          isPointInPath: () => false,
           save() {},
           restore() {},
           scale() {},
@@ -650,7 +698,17 @@ function installMocks(win: any, jar = new CookieJar()) {
       this.sampleRate = typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : 48000;
     }
     createOscillator() {
-      return { type: "triangle", frequency: { value: 0 }, connect: () => {}, start: () => {} };
+      return {
+        type: "triangle",
+        frequency: {
+          value: 0,
+          setValueAtTime: () => {},
+          linearRampToValueAtTime: () => {},
+          exponentialRampToValueAtTime: () => {},
+        },
+        connect: () => {},
+        start: () => {},
+      };
     }
     createAnalyser() {
       return { connect: () => {} };
@@ -1291,10 +1349,11 @@ function installMocks(win: any, jar = new CookieJar()) {
     }
     async send(body?: any) {
       try {
+        const upperMethod = (this.#method || "GET").toUpperCase();
         const res = await win.fetch(this.#url, {
-          method: this.#method,
+          method: upperMethod,
           headers: this.#headers,
-          body: body ?? undefined,
+          body: upperMethod === "GET" || upperMethod === "HEAD" ? undefined : (body ?? undefined),
           credentials: this.withCredentials ? "include" : "same-origin",
         });
         this.status = res.status;
@@ -1578,17 +1637,37 @@ function installMocks(win: any, jar = new CookieJar()) {
     };
   }
 
-  // 14. 容錯處理非標準 CSS 選擇器（如 vue-meta 的 __dangerouslyDisableSanitizersByTagID）
+  // 14. 容錯處理非標準 CSS 選擇器，並保留原生 querySelectorAll 供代理自身安全使用
+  if (win.Node?.prototype?.cloneNode) {
+    win.__safeCloneNode = win.Node.prototype.cloneNode;
+  }
+  if (win.Document?.prototype?.querySelectorAll) {
+    win.__safeDocQSA = win.Document.prototype.querySelectorAll;
+  }
+  if (win.Element?.prototype?.querySelectorAll) {
+    win.__safeElQSA = win.Element.prototype.querySelectorAll;
+  }
   for (const Proto of [win.Element?.prototype, win.Document?.prototype, win.DocumentFragment?.prototype]) {
-    if (!Proto?.querySelectorAll) continue;
-    const origQSA = Proto.querySelectorAll;
-    Proto.querySelectorAll = function (selector: string) {
-      try {
-        return origQSA.call(this, selector);
-      } catch {
-        return win.document.createDocumentFragment().childNodes;
-      }
-    };
+    if (Proto?.querySelectorAll) {
+      const origQSA = Proto.querySelectorAll;
+      Proto.querySelectorAll = function (selector: string) {
+        try {
+          return origQSA.call(this, selector);
+        } catch {
+          return win.document.createDocumentFragment().childNodes;
+        }
+      };
+    }
+    if (Proto?.querySelector) {
+      const origQS = Proto.querySelector;
+      Proto.querySelector = function (selector: string) {
+        try {
+          return origQS.call(this, selector);
+        } catch {
+          return null;
+        }
+      };
+    }
   }
 
   // 15. 防止 CustomElement 重複註冊拋錯（如 lite-youtube）
@@ -1890,13 +1969,13 @@ function isClickable(el: Element): boolean {
 }
 
 function allDocs(win: Window): Document[] {
-  const frames = Array.from(win.document.querySelectorAll("iframe"));
+  const frames = safeQSA<any>(win.document, "iframe", win);
   return [win.document, ...frames.map((f: any) => f.contentDocument).filter(Boolean)];
 }
 
 function findInDocs(win: Window, sel: string): Element | null {
   for (const d of allDocs(win)) {
-    const el = d.querySelector(sel);
+    const el = safeQSA<Element>(d, sel, win)[0];
     if (el) return el;
   }
   return null;
@@ -1964,22 +2043,34 @@ function renderProxyHtml(win: Window, sid: string): Response {
   let formCounter = 0;
   let clickCounter = 0;
   for (const d of allDocs(win)) {
-    d.querySelectorAll("[data-proxy-id], [data-proxy-form]").forEach((e) => {
+    for (const e of safeQSA<Element>(d, "[data-proxy-id], [data-proxy-form]", win)) {
       e.removeAttribute("data-proxy-id");
       e.removeAttribute("data-proxy-form");
-    });
-    d.querySelectorAll("form").forEach((f) =>
-      f.setAttribute("data-proxy-form", String(formCounter++))
-    );
-    Array.from(d.querySelectorAll(CLICKABLE))
-      .filter(isClickable)
-      .forEach((el) => el.setAttribute("data-proxy-id", String(clickCounter++)));
+    }
+    for (const f of safeQSA<Element>(d, "form", win)) {
+      f.setAttribute("data-proxy-form", String(formCounter++));
+    }
+    for (const el of safeQSA<Element>(d, CLICKABLE, win).filter(isClickable)) {
+      el.setAttribute("data-proxy-id", String(clickCounter++));
+    }
   }
 
-  const cloneDoc = doc.cloneNode(true) as Document;
+  let cloneDoc: Document | null = null;
+  try {
+    cloneDoc = (
+      typeof doc.cloneNode === "function"
+        ? doc.cloneNode(true)
+        : (win as any).__safeCloneNode?.call(doc, true)
+    ) as Document;
+  } catch {
+    cloneDoc = null;
+  }
+  if (!cloneDoc || typeof cloneDoc.createElement !== "function") {
+    return text(`[無法渲染頁面文件: ${win.location.href}（可能受反爬腳本修改 DOM）]`, 502);
+  }
   const baseUrl = win.location.href;
 
-  const anchorEl = cloneDoc.querySelector("[data-scroll-anchor]");
+  const anchorEl = safeQSA<Element>(cloneDoc, "[data-scroll-anchor]", win)[0];
   if (anchorEl) {
     const p = cloneDoc.createElement("p");
     const a = cloneDoc.createElement("a");
@@ -1992,8 +2083,8 @@ function renderProxyHtml(win: Window, sid: string): Response {
 
 
   // 0. 展開 <iframe> 內部文件（讓終端機瀏覽器也能直接看到並操作框架內的動態內容）
-  const origIframes = Array.from(doc.querySelectorAll("iframe"));
-  const cloneIframes = Array.from(cloneDoc.querySelectorAll("iframe"));
+  const origIframes = safeQSA<any>(doc, "iframe", win);
+  const cloneIframes = safeQSA<any>(cloneDoc, "iframe", win);
   origIframes.forEach((origFrame, idx) => {
     const target = cloneIframes[idx];
     if (!target) return;
@@ -2030,22 +2121,22 @@ function renderProxyHtml(win: Window, sid: string): Response {
   });
 
   // 1. 超連結
-  cloneDoc.querySelectorAll("a[href]").forEach((a) => {
+  for (const a of safeQSA<Element>(cloneDoc, "a[href]", win)) {
     if (a.hasAttribute("data-proxy-internal")) {
       a.removeAttribute("data-proxy-internal");
-      return;
+      continue;
     }
     const raw = (a.getAttribute("href") ?? "").trim();
-    if (!raw || raw.startsWith("#") || /^(javascript|mailto|tel|data|blob):/i.test(raw)) return;
+    if (!raw || raw.startsWith("#") || /^(javascript|mailto|tel|data|blob):/i.test(raw)) continue;
     try {
       const abs = new URL(raw, baseUrl);
-      if (!/^https?:$/.test(abs.protocol)) return;
+      if (!/^https?:$/.test(abs.protocol)) continue;
       a.setAttribute("href", `/?__sid=${sid}&url=${encodeURIComponent(abs.href)}`);
     } catch {}
-  });
+  }
 
   // 2. 表單
-  cloneDoc.querySelectorAll("form[data-proxy-form]").forEach((form) => {
+  for (const form of safeQSA<Element>(cloneDoc, "form[data-proxy-form]", win)) {
     const mkHidden = (name: string, value: string) => {
       const i = cloneDoc.createElement("input");
       i.setAttribute("type", "hidden");
@@ -2061,16 +2152,16 @@ function renderProxyHtml(win: Window, sid: string): Response {
       mkHidden("__sid", sid),
       mkHidden("__form", form.getAttribute("data-proxy-form")!),
     );
-  });
+  }
 
   // 3. 按鈕 → 實體連結
-  cloneDoc.querySelectorAll("[data-proxy-id]").forEach((el) => {
+  for (const el of safeQSA<Element>(cloneDoc, "[data-proxy-id]", win)) {
     const id = el.getAttribute("data-proxy-id")!;
     const link = cloneDoc.createElement("a");
     link.setAttribute("href", `/?__sid=${sid}&__click=${id}`);
 
     const temp = el.cloneNode(true) as HTMLElement;
-    temp.querySelectorAll("style, script").forEach((s) => s.remove());
+    for (const s of safeQSA<Element>(temp, "style, script", win)) s.remove();
 
     const label = (
       temp.textContent?.trim() ||
@@ -2082,7 +2173,7 @@ function renderProxyHtml(win: Window, sid: string): Response {
 
     link.textContent = `[⚡${label}]`;
     el.replaceWith(link);
-  });
+  }
   
 function parseSvgPx(val: string | null): number | null {
   if (!val) return null;
@@ -2127,12 +2218,12 @@ function isDecorativeSvg(svg: Element): boolean {
 
     // 3.5 獨立 <svg> → 替換為可下載連結（避免無 CSS 時變成巨無霸圖示）
   const svgBlobs: string[] = [];
-  cloneDoc.querySelectorAll("svg").forEach((svg) => {
+  for (const svg of safeQSA<Element>(cloneDoc, "svg", win)) {
     // 若 svg 位於已被轉成按鈕的元素內，會在按鈕處理時自動清理，這裡跳過
-    if (svg.closest("[data-proxy-id]")) return;
+    if (svg.closest("[data-proxy-id]")) continue;
     if (!SVG_DETAIL && isDecorativeSvg(svg)) {
       svg.remove();
-      return;
+      continue;
     }
 
     // 補齊標準 xmlns 屬性，確保下載後的 .svg 檔案能被任何檢視器單獨開啟
@@ -2153,22 +2244,24 @@ function isDecorativeSvg(svg: Element): boolean {
     link.setAttribute("href", `/?__sid=${sid}&__svg=${idx}`);
     link.textContent = `[svg文件:${label}]`;
     svg.replaceWith(link);
-  });
+  }
   (win as any).__svgBlobs = svgBlobs;
 
 
   // 4. 合併清理腳本、樣式與隱藏元素（保留 aria-hidden 避免對話框開啟時誤刪整頁內容）
-  cloneDoc
-    .querySelectorAll(
-      'script, noscript, style, link[rel="stylesheet"], meta[charset], meta[http-equiv], [hidden], .modern-browser',
-    )
-    .forEach((e) => e.remove());
+  for (const e of safeQSA<Element>(
+    cloneDoc,
+    'script, noscript, style, link[rel="stylesheet"], meta[charset], meta[http-equiv], [hidden], .modern-browser',
+    win,
+  )) {
+    e.remove();
+  }
 
-  cloneDoc.querySelectorAll("[style]").forEach((el) => {
+  for (const el of safeQSA<Element>(cloneDoc, "[style]", win)) {
     if (/display\s*:\s*none/i.test(el.getAttribute("style") ?? "")) {
       el.remove();
     }
-  });
+  }
 
   if (!cloneDoc.body?.textContent?.trim()) {
     const targetEl = doc.querySelector("#app") || doc.body;
